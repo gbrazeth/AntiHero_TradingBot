@@ -7,6 +7,11 @@ import type { WebhookPayload } from '../webhook/webhook.schema.js';
 
 export interface ScannerSnapshot {
     enabled: boolean;
+    strategyVersion: string;
+    confirmBarClose: boolean;
+    slRoiPct: number;
+    cooldownHours: number;
+    dailyMaxLossUsdt: number;
     symbol: string;
     timeframe: string;
     lastCheckAt: string | null;
@@ -24,20 +29,25 @@ export interface ScannerSnapshot {
 }
 
 /**
- * MarketScanner — Built-in TradingView Replacement Engine (Setup Pedro v4.1)
+ * MarketScanner — Built-in TradingView Replacement Engine (Setup Pedro v4.2)
  *
- * Polls BloFin 1H candles directly every 15 seconds, computes:
+ * Polls BloFin 1H candles every 15 seconds and evaluates confirmed (closed) bars:
  *  - SMA(9)
  *  - WMA(250)
  *  - Crossover (SMA9 crosses above WMA250 -> SMA_ENTRY_LONG)
  *  - Crossunder (SMA9 crosses below WMA250 -> SMA_ENTRY_SHORT)
  *
- * Matches TradingView's `alert.freq_once_per_bar` behavior by keying idempotency
- * on the 1H candle open timestamp (`barTimestampIso`).
+ * Only triggers on confirmed closed 1H candles (when SCANNER_CONFIRM_CLOSE=true)
+ * to eliminate mid-bar false crossovers in sideways markets.
  */
 export class MarketScanner {
     private lastSnapshot: ScannerSnapshot = {
         enabled: env.NATIVE_SCANNER_ENABLED,
+        strategyVersion: 'v4.2',
+        confirmBarClose: env.SCANNER_CONFIRM_CLOSE,
+        slRoiPct: env.SL_ROI * 100,
+        cooldownHours: env.SL_COOLDOWN_HOURS,
+        dailyMaxLossUsdt: env.DAILY_MAX_LOSS_USDT,
         symbol: env.SCANNER_SYMBOL,
         timeframe: env.SCANNER_TIMEFRAME,
         lastCheckAt: null,
@@ -65,7 +75,7 @@ export class MarketScanner {
     }
 
     /**
-     * Evaluates the latest 300 1H candles from BloFin and triggers a signal if a crossover occurs.
+     * Evaluates the latest 300 1H candles from BloFin and triggers a signal if a confirmed crossover occurs.
      */
     public async scanOnce(): Promise<ScannerSnapshot> {
         if (!env.NATIVE_SCANNER_ENABLED) {
@@ -74,18 +84,26 @@ export class MarketScanner {
 
         const symbol = env.SCANNER_SYMBOL;
         const bar = env.SCANNER_TIMEFRAME;
-        const candles = await this.exchange.getCandles(symbol, bar, 300);
+        const allCandles = await this.exchange.getCandles(symbol, bar, 300);
 
-        if (candles.length < 252) {
-            this.logger.warn({ count: candles.length }, 'Not enough candles to compute WMA(250)');
+        // Live market price from the newest bar (even if still forming)
+        const livePrice = allCandles[allCandles.length - 1]?.close ?? null;
+
+        // Setup v4.2: evaluate ONLY confirmed (closed) 1H candles when SCANNER_CONFIRM_CLOSE is true
+        const evalCandles = env.SCANNER_CONFIRM_CLOSE
+            ? allCandles.filter((c) => c.confirm)
+            : allCandles;
+
+        if (evalCandles.length < 252) {
+            this.logger.warn({ count: evalCandles.length }, 'Not enough confirmed candles to compute WMA(250)');
             return this.lastSnapshot;
         }
 
-        const closes = candles.map((c) => c.close);
+        const closes = evalCandles.map((c) => c.close);
         const currIdx = closes.length - 1;
         const prevIdx = closes.length - 2;
 
-        const currBar = candles[currIdx]!;
+        const currBar = evalCandles[currIdx]!;
         const currBarIso = new Date(currBar.timestamp).toISOString();
 
         const sma9 = this.computeSma(closes, 9, currIdx);
@@ -94,16 +112,22 @@ export class MarketScanner {
         const prevSma9 = this.computeSma(closes, 9, prevIdx);
         const prevWma250 = this.computeWma(closes, 250, prevIdx);
 
-        const closePrice = currBar.close;
-        const distPct = ((closePrice - wma250) / wma250) * 100;
+        const barClosePrice = currBar.close;
+        const executionPrice = livePrice ?? barClosePrice;
+        const distPct = ((barClosePrice - wma250) / wma250) * 100;
 
         this.lastSnapshot = {
             enabled: env.NATIVE_SCANNER_ENABLED,
+            strategyVersion: 'v4.2',
+            confirmBarClose: env.SCANNER_CONFIRM_CLOSE,
+            slRoiPct: env.SL_ROI * 100,
+            cooldownHours: env.SL_COOLDOWN_HOURS,
+            dailyMaxLossUsdt: env.DAILY_MAX_LOSS_USDT,
             symbol,
             timeframe: bar,
             lastCheckAt: new Date().toISOString(),
             currentBarTimestamp: currBarIso,
-            closePrice,
+            closePrice: executionPrice,
             sma9: parseFloat(sma9.toFixed(2)),
             wma250: parseFloat(wma250.toFixed(2)),
             prevSma9: parseFloat(prevSma9.toFixed(2)),
@@ -124,22 +148,32 @@ export class MarketScanner {
             return this.lastSnapshot;
         }
 
-        const event = crossUp ? 'SMA_ENTRY_LONG' : 'SMA_ENTRY_SHORT';
-
-        // Check WMA 2% filter (same rule as Pine Script & RiskManager)
-        const wmaThreshold = env.WMA_FILTER_PCT;
-        const isWmaOkLong = closePrice <= wma250 * (1 + wmaThreshold);
-        const isWmaOkShort = closePrice >= wma250 * (1 - wmaThreshold);
-
-        if ((crossUp && !isWmaOkLong) || (crossDown && !isWmaOkShort)) {
+        // Staleness guard: for confirmed 1H candles, only execute within 30 min after bar close
+        // (bar.timestamp is candle open time, so bar closes at timestamp + 60m -> max age 90m)
+        if (env.SCANNER_CONFIRM_CLOSE && Date.now() - currBar.timestamp > 90 * 60 * 1000) {
             this.logger.info(
-                { event, closePrice, wma250, distPct: distPct.toFixed(2) },
-                'Native Scanner detected SMA9xWMA250 crossover, but blocked by WMA distance filter'
+                { bar: currBarIso },
+                'Confirmed crossover bar is stale (>30m after close) — skipping'
             );
             return this.lastSnapshot;
         }
 
-        // Enforce once_per_bar idempotency using the candle's opening timestamp
+        const event = crossUp ? 'SMA_ENTRY_LONG' : 'SMA_ENTRY_SHORT';
+
+        // Check WMA 2% filter (same rule as Pine Script & RiskManager)
+        const wmaThreshold = env.WMA_FILTER_PCT;
+        const isWmaOkLong = barClosePrice <= wma250 * (1 + wmaThreshold);
+        const isWmaOkShort = barClosePrice >= wma250 * (1 - wmaThreshold);
+
+        if ((crossUp && !isWmaOkLong) || (crossDown && !isWmaOkShort)) {
+            this.logger.info(
+                { event, barClosePrice, wma250, distPct: distPct.toFixed(2) },
+                'Native Scanner detected confirmed SMA9xWMA250 crossover, but blocked by WMA distance filter'
+            );
+            return this.lastSnapshot;
+        }
+
+        // Enforce once_per_bar idempotency using the closed candle's opening timestamp
         const hash = createIdempotencyHash(symbol, event, currBarIso);
         const existing = await prisma.signal.findUnique({
             where: { idempotencyHash: hash },
@@ -150,13 +184,13 @@ export class MarketScanner {
         }
 
         const payload: WebhookPayload = {
-            strategy_id: 'PEDRO_NATIVE_V41',
+            strategy_id: 'PEDRO_NATIVE_V42',
             exchange: 'BLOFIN',
             symbol,
             timeframe: '60',
-            price: closePrice,
+            price: executionPrice,
             timestamp: currBarIso,
-            bar_close: false,
+            bar_close: env.SCANNER_CONFIRM_CLOSE,
             event,
             wma_250: parseFloat(wma250.toFixed(2)),
         };
@@ -169,7 +203,7 @@ export class MarketScanner {
                 timeframe: payload.timeframe,
                 price: payload.price,
                 signalTimestamp: payload.timestamp,
-                barClose: false,
+                barClose: env.SCANNER_CONFIRM_CLOSE,
                 event: payload.event,
                 idempotencyHash: hash,
             },
@@ -179,8 +213,8 @@ export class MarketScanner {
         this.lastSnapshot.lastTriggeredEvent = event;
 
         this.logger.info(
-            { signalId: signal.id, event, closePrice, sma9, wma250, bar: currBarIso },
-            '🚀 Native MarketScanner triggered SMA9 x WMA250 signal!'
+            { signalId: signal.id, event, executionPrice, sma9, wma250, bar: currBarIso, barClose: env.SCANNER_CONFIRM_CLOSE },
+            '🚀 Native MarketScanner (v4.2) triggered confirmed 1H SMA9 x WMA250 signal!'
         );
 
         try {

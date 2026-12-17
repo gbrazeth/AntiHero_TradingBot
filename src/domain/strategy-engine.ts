@@ -21,7 +21,7 @@ export class StrategyEngine {
         this.risk = new RiskManager(logger);
         this.exchange = new BloFinAdapter(logger);
         this.telegram = new TelegramNotifier(logger);
-        this.tpManager = new TpManager(logger, this.exchange, this.telegram);
+        this.tpManager = new TpManager(logger, this.exchange, this.telegram, this.risk);
         this.scanner = new MarketScanner(logger, this.exchange, (payload, signalId) =>
             this.handleSignal(payload, signalId)
         );
@@ -102,7 +102,7 @@ export class StrategyEngine {
             });
 
             if (dbPos && !realPos) {
-                this.logger.info({ symbol, posId: dbPos.id }, 'Sync: Position closed on Binance (likely SL or trailing). Updating DB.');
+                this.logger.info({ symbol, posId: dbPos.id }, 'Sync: Position closed on BloFin (likely SL or manual). Updating DB.');
 
                 // Cancel any dangling stops
                 await this.exchange.cancelAllOpenOrders(symbol);
@@ -136,12 +136,17 @@ export class StrategyEngine {
                         price: closePrice,
                         pnl: parseFloat(slHitPnl.toFixed(4)),
                         roiPct: parseFloat(roiPct.toFixed(2)),
-                        details: 'Position fully closed on Binance (SL, Trailing, or manual)',
+                        details: 'Position fully closed on BloFin (SL or manual)',
                     },
                 });
+
+                const dailyStatus = await this.risk.recordDailyPnl(slHitPnl);
+                if (dailyStatus.killSwitchTriggered) {
+                    await this.telegram.notifyKillSwitch(dailyStatus.dailyRealizedPnl);
+                }
             }
         } catch (err) {
-            this.logger.warn({ err, symbol }, 'Failed to sync position state from Binance');
+            this.logger.warn({ err, symbol }, 'Failed to sync position state from BloFin');
         }
     }
 
@@ -204,6 +209,11 @@ export class StrategyEngine {
                         details: `Position closed due to opposite trend signal`,
                     },
                 });
+
+                const dailyStatus = await this.risk.recordDailyPnl(pnl);
+                if (dailyStatus.killSwitchTriggered) {
+                    await this.telegram.notifyKillSwitch(dailyStatus.dailyRealizedPnl);
+                }
             }
         }
 

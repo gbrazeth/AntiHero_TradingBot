@@ -109,11 +109,11 @@ export class TelegramNotifier {
         );
     }
 
-    async notifyKillSwitch(dailyLoss: number): Promise<void> {
+    async notifyKillSwitch(dailyLossUsdt: number): Promise<void> {
         await this.send(
             `🚨 *KILL SWITCH ACTIVATED*\n` +
-            `Daily loss limit reached: \`${(dailyLoss * 100).toFixed(2)}%\`\n` +
-            `No more trades will be executed today.`,
+            `Limite de perda diária atingido: \`$${dailyLossUsdt.toFixed(2)} USDT\`\n` +
+            `Novas entradas pausadas automaticamente até amanhã (00:00 UTC).`,
         );
     }
 

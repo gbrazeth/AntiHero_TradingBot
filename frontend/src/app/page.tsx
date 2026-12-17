@@ -70,9 +70,9 @@ interface ScannerData {
 
 const EVENT_CONFIG: Record<string, { emoji: string; label: string; color: string }> = {
   ENTRY: { emoji: '🟢', label: 'Entry', color: 'text-success' },
-  TP1_HIT: { emoji: '🎯', label: 'TP1 Hit (10%)', color: 'text-success' },
-  TP2_HIT: { emoji: '🎯', label: 'TP2 Hit (25%)', color: 'text-success' },
-  TP3_HIT: { emoji: '🎯', label: 'TP3 Hit (50%)', color: 'text-success' },
+  TP1_HIT: { emoji: '🎯', label: 'TP1 Hit (15%)', color: 'text-success' },
+  TP2_HIT: { emoji: '🎯', label: 'TP2 Hit (35%)', color: 'text-success' },
+  TP3_HIT: { emoji: '🎯', label: 'TP3 Hit (60%)', color: 'text-success' },
   TP4_HIT: { emoji: '🎯', label: 'TP4 Hit (100%)', color: 'text-success' },
   TP5_HIT: { emoji: '🎯', label: 'TP5 Hit (200%)', color: 'text-success' },
   TP6_HIT: { emoji: '🏆', label: 'TP6 Hit (300%)', color: 'text-success' },

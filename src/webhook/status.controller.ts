@@ -207,9 +207,28 @@ export async function statusController(app: FastifyInstance): Promise<void> {
         const isMainnet = !env.BLOFIN_BASE_URL.includes('demo');
         return reply.send({
             exchange: 'BLOFIN',
+            strategyVersion: 'v4.2',
             network: isMainnet ? 'mainnet' : 'testnet',
             baseUrl: env.BLOFIN_BASE_URL,
             nativeScannerEnabled: env.NATIVE_SCANNER_ENABLED,
+            strategyConfig: {
+                confirmBarClose: env.SCANNER_CONFIRM_CLOSE,
+                qtyValueUsdt: env.QTY_VALUE_USDT,
+                leverage: env.LEVERAGE,
+                slRoiPct: env.SL_ROI * 100,
+                slPricePct: Number(((env.SL_ROI / (env.LEVERAGE || 20)) * 100).toFixed(3)),
+                slCooldownHours: env.SL_COOLDOWN_HOURS,
+                dailyMaxLossUsdt: env.DAILY_MAX_LOSS_USDT,
+                wmaFilterPct: env.WMA_FILTER_PCT * 100,
+                tps: [
+                    { level: 1, roiPct: env.TP1_ROI * 100, slicePct: env.TP1_SLICE * 100, slRoiPct: 3 },
+                    { level: 2, roiPct: env.TP2_ROI * 100, slicePct: env.TP2_SLICE * 100, slRoiPct: 10 },
+                    { level: 3, roiPct: env.TP3_ROI * 100, slicePct: env.TP3_SLICE * 100, slRoiPct: 25 },
+                    { level: 4, roiPct: env.TP4_ROI * 100, slicePct: env.TP4_SLICE * 100, slRoiPct: 50 },
+                    { level: 5, roiPct: env.TP5_ROI * 100, slicePct: env.TP5_SLICE * 100, slRoiPct: 100 },
+                    { level: 6, roiPct: env.TP6_ROI * 100, slicePct: env.TP6_SLICE * 100, slRoiPct: null },
+                ],
+            },
             authConfigured: {
                 keyLen: env.BLOFIN_API_KEY.trim().length,
                 secretLen: (env.BLOFIN_API_SECRET || env.BLOFIN_API_SEC).trim().length,

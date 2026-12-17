@@ -2,6 +2,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import { prisma } from '../infra/prisma.js';
 import { BloFinAdapter } from '../infra/blofin-adapter.js';
 import { TelegramNotifier } from '../infra/telegram-notifier.js';
+import { RiskManager } from './risk-manager.js';
 import { env } from '../config/env.js';
 
 interface PositionData {
@@ -18,12 +19,21 @@ interface PositionData {
 }
 
 export class TpManager {
+    /**
+     * Setup Pedro v4.2 — Optimized TP Ladder:
+     *  - TP1 (+15% ROI): close 30% -> move SL to +3% ROI (covers BloFin fees + net profit)
+     *  - TP2 (+35% ROI): close 20% -> move SL to +10% ROI
+     *  - TP3 (+60% ROI): close 15% -> move SL to +25% ROI
+     *  - TP4 (+100% ROI): close 15% -> move SL to +50% ROI
+     *  - TP5 (+200% ROI): close 10% -> move SL to +100% ROI
+     *  - TP6 (+300% ROI): close 10% (remaining) -> full close
+     */
     private get TpLevels() {
         return [
-            { level: 1, roi: env.TP1_ROI, slicePct: env.TP1_SLICE, slRoi: 0 },
-            { level: 2, roi: env.TP2_ROI, slicePct: env.TP2_SLICE, slRoi: 0 },
-            { level: 3, roi: env.TP3_ROI, slicePct: env.TP3_SLICE, slRoi: 0.10 },
-            { level: 4, roi: env.TP4_ROI, slicePct: env.TP4_SLICE, slRoi: 0.25 },
+            { level: 1, roi: env.TP1_ROI, slicePct: env.TP1_SLICE, slRoi: 0.03 },
+            { level: 2, roi: env.TP2_ROI, slicePct: env.TP2_SLICE, slRoi: 0.10 },
+            { level: 3, roi: env.TP3_ROI, slicePct: env.TP3_SLICE, slRoi: 0.25 },
+            { level: 4, roi: env.TP4_ROI, slicePct: env.TP4_SLICE, slRoi: 0.50 },
             { level: 5, roi: env.TP5_ROI, slicePct: env.TP5_SLICE, slRoi: 1.00 },
             { level: 6, roi: env.TP6_ROI, slicePct: env.TP6_SLICE, slRoi: null },
         ];
@@ -32,7 +42,8 @@ export class TpManager {
     constructor(
         private readonly logger: FastifyBaseLogger,
         private readonly exchange: BloFinAdapter,
-        private readonly telegram: TelegramNotifier
+        private readonly telegram: TelegramNotifier,
+        private readonly risk: RiskManager
     ) {}
 
     async checkAndExecuteTPs(position: PositionData): Promise<void> {
@@ -133,9 +144,11 @@ export class TpManager {
                     currentQty: newQty,
                     lastTpHit: tp.level,
                     realizedPnl: currentRealized + realizedPnl,
-                    ...(tp.slRoi === 0 ? { beApplied: true } : {})
+                    ...(tp.slRoi !== null && tp.slRoi >= 0 ? { beApplied: true } : {})
                 }
             });
+
+            await this.risk.recordDailyPnl(realizedPnl);
             
             position.currentQty = newQty;
         }
@@ -146,7 +159,8 @@ export class TpManager {
         if (position.currentQty > 0 && tp.slRoi !== null) {
             const slPrice = this.calculateSlPrice(position.entryPrice, position.side, tp.slRoi);
             await this.updateStopLoss(position, slPrice);
-            newSlPriceMessage = `Movido para ${slPrice} (${(tp.slRoi * 100).toFixed(0)}% ROI)`;
+            const sign = tp.slRoi > 0 ? '+' : '';
+            newSlPriceMessage = `Movido para ${slPrice} (${sign}${(tp.slRoi * 100).toFixed(0)}% ROI)`;
         }
 
         await this.telegram.send(`🎯 *TP${tp.level} Atingido!*\nPar: \`${position.symbol}\`\nPreço: \`${currentPrice}\`\nROI: \`${(currentRoi * 100).toFixed(2)}%\`\nFechado: \`${qtyToClose}\` (Restam: \`${position.currentQty}\`)\nNovo Stop Loss: ${newSlPriceMessage}`);
